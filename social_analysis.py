@@ -501,8 +501,17 @@ def apply_inclusions(df, inclusion_periods):
     return df[keep_mask].reset_index(drop=True)
 
 
-def filter_subset_windows(df_proc, windows, window_mode):
-    """Filter a processed (MultiIndex) DataFrame by time windows."""
+def filter_subset_windows(df_proc, windows, window_mode, end_inclusive=True):
+    """Filter a processed (MultiIndex) DataFrame by time windows.
+
+    Window times are 'HH:MM' or 'HH:MM:SS'. The start is always part of the
+    window. `end_inclusive` decides whether the end moment is too: True (the
+    default, same as before v1.2.3) counts a sample exactly at the end time;
+    False leaves it out, so when consecutive blocks are separate subsets
+    (09:00:00-09:00:30 and 09:00:30-09:01:00), the boundary sample is not
+    counted in both. Within one subset the windows form one selection, so a
+    shared boundary sample is counted once either way.
+    """
     if not windows or not window_mode:
         return df_proc
 
@@ -515,7 +524,8 @@ def filter_subset_windows(df_proc, windows, window_mode):
     for w in windows:
         start_us = _clock_us(pd.to_datetime(w['start']).time())
         end_us = _clock_us(pd.to_datetime(w['end']).time())
-        hit |= np.asarray(dates == w['date']) & (tod >= start_us) & (tod <= end_us)
+        before_end = (tod <= end_us) if end_inclusive else (tod < end_us)
+        hit |= np.asarray(dates == w['date']) & (tod >= start_us) & before_end
 
     df = df[hit] if window_mode == 'include' else df[~hit]
 

@@ -1,5 +1,5 @@
 ============================================
-  TrackLab - Companion  v1.2.2
+  TrackLab - Companion  v1.2.3
   Social Interaction Analysis Tool
 ============================================
 
