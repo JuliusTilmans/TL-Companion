@@ -4,7 +4,7 @@ A Streamlit application for analysing UWB position-tracking data (TrackLab expor
 
 Developed as part of a master's thesis.
 
-Current version: **v1.2.2**
+Current version: **v1.2.3**
 
 ## Quick start (Windows, no installation)
 

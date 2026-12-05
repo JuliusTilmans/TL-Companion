@@ -1,4 +1,22 @@
 """
+Streamlit Subset Builder Component.
+
+v1.2.3 (2026-12-05): window times to the second.
+- Start/End are text fields (HH:MM:SS; HH:MM still accepted) because the
+  bundled Streamlit 1.55 time picker has no seconds. Stored as 'HH:MM:SS';
+  windows stored as 'HH:MM' keep working.
+- Per-subset 'Include end time' switch ('end_inclusive', default True =
+  unchanged behaviour). Passed to filter_subset_windows on page 3 and
+  recorded in config_used.json via the subset dicts.
+- Warnings per window: outside/partly outside the recording, overlapping
+  another window of the same subset. Very short windows are flagged
+  on page 3 (short_window_warnings), where the timestep is known.
+- Fix: the timeline preview no longer assumes 'HH:MM'.
+
+Return contract: as below, plus 'end_inclusive' (bool) per custom subset.
+
+--- earlier notes (written when the file was streamlit_subsets_v6.py) ---
+
 Streamlit Subset Builder Component v6.
 
 v6 (2026-10-17): identical to v5 except that it imports from
@@ -39,12 +57,112 @@ USAGE:
     subsets = render_subset_builder_v3(available_dates, raw_df)
 """
 
+import re
+
 import streamlit as st
 import pandas as pd
 import numpy as np
 from datetime import time as dt_time
 
 from social_analysis import _time_of_day_us, _clock_us, parse_timestamps
+
+
+# =============================================================================
+# CLOCK TIMES (v1.2.3: seconds)
+# =============================================================================
+# Window times are typed as text because the bundled Streamlit (1.55) time
+# picker cannot show seconds. Stored as 'HH:MM:SS'; windows saved before
+# v1.2.3 are 'HH:MM' and are read the same way (seconds = 0).
+
+_CLOCK_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$")
+CLOCK_FORMAT_HELP = "Use HH:MM:SS, e.g. 09:05:30 (HH:MM also works and means :00 seconds)."
+
+
+def _parse_clock(text):
+    """'H:MM', 'HH:MM' or 'HH:MM:SS' -> datetime.time, or None if invalid."""
+    if text is None:
+        return None
+    m = _CLOCK_RE.match(str(text))
+    if not m:
+        return None
+    h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    if h > 23 or mi > 59 or s > 59:
+        return None
+    return dt_time(h, mi, s)
+
+
+def _fmt_clock(t):
+    return t.strftime('%H:%M:%S')
+
+
+def _window_us(w):
+    """(start_us, end_us) since midnight for a stored window."""
+    return _clock_us(_parse_clock(w['start'])), _clock_us(_parse_clock(w['end']))
+
+
+def _validate_window(start_text, end_text):
+    """Return (start, end, error). On error, start and end are None."""
+    start, end = _parse_clock(start_text), _parse_clock(end_text)
+    bad = [name for name, val in (("Start", start), ("End", end)) if val is None]
+    if bad:
+        return None, None, f"{' and '.join(bad)} time not understood. {CLOCK_FORMAT_HELP}"
+    if start >= end:
+        return None, None, "End time must be after start time."
+    return start, end, None
+
+
+def _day_ranges(raw_df):
+    """{'DD-MM-YYYY': (first_us, last_us)} of the recording, per day."""
+    def compute():
+        ts = parsed_timestamps(raw_df).dropna()
+        tod = pd.Series(_time_of_day_us(ts), index=ts.index)
+        g = tod.groupby(ts.dt.normalize())
+        return {d.strftime('%d-%m-%Y'): (int(lo), int(hi))
+                for d, lo, hi in zip(g.min().index, g.min().values, g.max().values)}
+    return cached_for_upload('_subset_day_ranges', raw_df, None, compute)
+
+
+def _window_warnings(subset, w_idx, day_ranges):
+    """Non-blocking warnings for one window: outside the recording, overlap."""
+    w = subset['windows'][w_idx]
+    s_us, e_us = _window_us(w)
+    out = []
+
+    if day_ranges is not None:
+        rng = day_ranges.get(w['date'])
+        if rng is None or e_us < rng[0] or s_us > rng[1]:
+            out.append("Outside the recording for this date: this window holds no data.")
+        elif s_us < rng[0] or e_us > rng[1]:
+            out.append("Partly outside the recording for this date.")
+
+    # Windows that only touch (one ends where the next starts) are not
+    # flagged: within a subset the windows form one selection, so a shared
+    # boundary sample is counted once.
+    for o_idx, o in enumerate(subset['windows']):
+        if o_idx == w_idx or o['date'] != w['date']:
+            continue
+        o_s, o_e = _window_us(o)
+        if s_us < o_e and o_s < e_us:
+            out.append(f"Overlaps with {o['start']} → {o['end']}.")
+    return out
+
+
+def short_window_warnings(subsets, timestep_ms, min_samples=10):
+    """Lines describing windows that hold fewer than `min_samples` samples."""
+    lines = []
+    for s in subsets:
+        if s.get('window_mode') is None:
+            continue
+        extra = 1 if s.get('end_inclusive', True) else 0
+        for w in s['windows']:
+            s_us, e_us = _window_us(w)
+            n = int((e_us - s_us) // (timestep_ms * 1000)) + extra
+            if n < min_samples:
+                lines.append(
+                    f"**{s['name']}**: {w['start']} → {w['end']} "
+                    f"covers about {n} sample{'s' if n != 1 else ''}"
+                )
+    return lines
 
 
 def parsed_timestamps(raw_df):
@@ -88,7 +206,7 @@ def cached_for_upload(name, raw_df, params, compute):
 # ROW COUNT ESTIMATION
 # =============================================================================
 
-def _estimate_row_count(raw_df, windows, window_mode, date_str):
+def _estimate_row_count(raw_df, windows, window_mode, date_str, end_inclusive=True):
     """Estimate how many raw rows a subset's windows would capture.
 
     Uses the raw DataFrame (before processing) for fast feedback.
@@ -123,11 +241,11 @@ def _estimate_row_count(raw_df, windows, window_mode, date_str):
     for w in windows:
         w_date = w.get('date', date_str)
         target_date = pd.to_datetime(w_date, dayfirst=True).date()
-        start_us = _clock_us(pd.to_datetime(w['start']).time())
-        end_us = _clock_us(pd.to_datetime(w['end']).time())
+        start_us, end_us = _window_us(w)
+        before_end = (tod <= end_us) if end_inclusive else (tod < end_us)
         mask |= (
             (day == pd.Timestamp(target_date)).to_numpy()
-            & (tod >= start_us) & (tod <= end_us)
+            & (tod >= start_us) & before_end
         )
     return int(mask.sum()) if window_mode == 'include' else int((~mask).sum())
 
@@ -274,17 +392,21 @@ def render_subset_builder_v3(available_dates, raw_df=None, key_prefix="sub"):
             )
 
         with aw_col2:
-            add_start = st.time_input(
+            add_start = st.text_input(
                 "Start",
-                value=dt_time(9, 0),
-                key=f"{key_prefix}_add_start",
+                value="09:00:00",
+                placeholder="HH:MM:SS",
+                help=CLOCK_FORMAT_HELP,
+                key=f"{key_prefix}_add_start_txt",
             )
 
         with aw_col3:
-            add_end = st.time_input(
+            add_end = st.text_input(
                 "End",
-                value=dt_time(9, 30),
-                key=f"{key_prefix}_add_end",
+                value="09:30:00",
+                placeholder="HH:MM:SS",
+                help=CLOCK_FORMAT_HELP,
+                key=f"{key_prefix}_add_end_txt",
             )
 
         with aw_col4:
@@ -301,15 +423,16 @@ def render_subset_builder_v3(available_dates, raw_df=None, key_prefix="sub"):
                                      use_container_width=True)
 
         if add_clicked:
-            if add_start >= add_end:
-                st.error("Start time must be before end time.")
+            start_t, end_t, err = _validate_window(add_start, add_end)
+            if err:
+                st.error(err)
             else:
                 for s in custom_subsets:
                     if s['name'] == target_subset:
                         s['windows'].append({
                             'date': add_date,
-                            'start': add_start.strftime('%H:%M'),
-                            'end': add_end.strftime('%H:%M'),
+                            'start': _fmt_clock(start_t),
+                            'end': _fmt_clock(end_t),
                             'label': add_label.strip() if add_label else '',
                         })
                         break
@@ -329,10 +452,13 @@ def render_subset_builder_v3(available_dates, raw_df=None, key_prefix="sub"):
                 or e_w_idx >= len(custom_subsets[e_idx]['windows'])):
             st.session_state[edit_key] = None
 
+    day_ranges = _day_ranges(raw_df) if raw_df is not None else None
+
     # Custom subset cards
     for idx, subset in enumerate(custom_subsets):
         n_windows = len(subset['windows'])
-        mode_label = subset['window_mode']
+        end_inclusive = subset.get('end_inclusive', True)
+        mode_label = subset['window_mode'] + ("" if end_inclusive else ", end excluded")
 
         # Row count
         row_count_str = ""
@@ -340,6 +466,7 @@ def render_subset_builder_v3(available_dates, raw_df=None, key_prefix="sub"):
             est = _estimate_row_count(
                 raw_df, subset['windows'], subset['window_mode'],
                 single_date or date_strings[0],
+                end_inclusive=end_inclusive,
             )
             if est is not None:
                 if est == 0:
@@ -369,16 +496,20 @@ def render_subset_builder_v3(available_dates, raw_df=None, key_prefix="sub"):
                         # ── Inline edit mode ──
                         ec1, ec2, ec3, ec4, ec5 = st.columns([1.2, 1.2, 2, 0.5, 0.5])
                         with ec1:
-                            edit_start = st.time_input(
+                            edit_start = st.text_input(
                                 "Start",
-                                value=pd.to_datetime(w['start']).time(),
-                                key=f"{key_prefix}_edit_start_{idx}_{w_idx}",
+                                value=_fmt_clock(_parse_clock(w['start'])),
+                                placeholder="HH:MM:SS",
+                                help=CLOCK_FORMAT_HELP,
+                                key=f"{key_prefix}_edit_start_txt_{idx}_{w_idx}",
                             )
                         with ec2:
-                            edit_end = st.time_input(
+                            edit_end = st.text_input(
                                 "End",
-                                value=pd.to_datetime(w['end']).time(),
-                                key=f"{key_prefix}_edit_end_{idx}_{w_idx}",
+                                value=_fmt_clock(_parse_clock(w['end'])),
+                                placeholder="HH:MM:SS",
+                                help=CLOCK_FORMAT_HELP,
+                                key=f"{key_prefix}_edit_end_txt_{idx}_{w_idx}",
                             )
                         with ec3:
                             edit_label = st.text_input(
@@ -390,11 +521,12 @@ def render_subset_builder_v3(available_dates, raw_df=None, key_prefix="sub"):
                             st.markdown("<br>", unsafe_allow_html=True)
                             if st.button("✓", key=f"{key_prefix}_save_{idx}_{w_idx}",
                                           help="Save"):
-                                if edit_start >= edit_end:
-                                    st.error("Start must be before end.")
+                                start_t, end_t, err = _validate_window(edit_start, edit_end)
+                                if err:
+                                    st.error(err)
                                 else:
-                                    w['start'] = edit_start.strftime('%H:%M')
-                                    w['end'] = edit_end.strftime('%H:%M')
+                                    w['start'] = _fmt_clock(start_t)
+                                    w['end'] = _fmt_clock(end_t)
                                     w['label'] = edit_label.strip()
                                     st.session_state[edit_key] = None
                                     st.rerun()
@@ -416,6 +548,8 @@ def render_subset_builder_v3(available_dates, raw_df=None, key_prefix="sub"):
                                 f"**{w['start']}** → **{w['end']}**"
                                 f"{label_str}"
                             )
+                            for warn in _window_warnings(subset, w_idx, day_ranges):
+                                st.caption(f"⚠️ {warn}")
                         with dc2:
                             if st.button("✏️", key=f"{key_prefix}_edit_{idx}_{w_idx}",
                                           help="Edit"):
@@ -451,6 +585,22 @@ def render_subset_builder_v3(available_dates, raw_df=None, key_prefix="sub"):
                     )
                     if new_mode != subset['window_mode']:
                         subset['window_mode'] = new_mode
+                        st.rerun()
+
+                    new_incl = st.toggle(
+                        "Include end time",
+                        value=end_inclusive,
+                        key=f"{key_prefix}_endincl_{idx}",
+                        help=(
+                            "On (default, same as before v1.2.3): a sample exactly at "
+                            "a window's end time belongs to the window. Turn off when "
+                            "you split a session into consecutive blocks as separate "
+                            "subsets (e.g. 10:00:00–10:00:30 and 10:00:30–10:01:00), "
+                            "so the boundary moment is not counted in two subsets."
+                        ),
+                    )
+                    if new_incl != end_inclusive:
+                        subset['end_inclusive'] = new_incl
                         st.rerun()
 
                 with set_col2:
@@ -498,6 +648,7 @@ def _build_return_value(custom_subsets):
             'name': s['name'],
             'windows': list(s['windows']),
             'window_mode': s['window_mode'],
+            'end_inclusive': s.get('end_inclusive', True),
         })
     return result
 
@@ -551,7 +702,7 @@ def _render_timeline_preview_inline(raw_df, subsets, date_strings):
             legendgroup='full',
             hovertemplate=(
                 f"Full Recording<br>"
-                f"{t_min.strftime('%H:%M')} → {t_max.strftime('%H:%M')}"
+                f"{t_min.strftime('%H:%M:%S')} → {t_max.strftime('%H:%M:%S')}"
                 "<extra></extra>"
             ),
         ))
@@ -571,10 +722,9 @@ def _render_timeline_preview_inline(raw_df, subsets, date_strings):
             date = matching[0]
             label = date.strftime('%d/%m/%Y')
 
-            h_start, m_start = map(int, w['start'].split(':'))
-            h_end, m_end = map(int, w['end'].split(':'))
-            x_start = h_start + m_start / 60
-            x_end = h_end + m_end / 60
+            s_us, e_us = _window_us(w)
+            x_start = s_us / 3_600_000_000
+            x_end = e_us / 3_600_000_000
 
             window_label = w.get('label', '')
             hover_text = (

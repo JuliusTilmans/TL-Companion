@@ -111,7 +111,9 @@ from social_analysis import (
     refresh_velocity,
     build_dyad_proximity_table,
 )
-from streamlit_subsets import render_subset_builder_v3, parsed_timestamps
+from streamlit_subsets import (
+    render_subset_builder_v3, parsed_timestamps, short_window_warnings,
+)
 
 
 st.set_page_config(page_title="Define Analysis & Run", page_icon="▶️", layout="wide")
@@ -235,6 +237,18 @@ if _tag_selection_error:
         "⛔ **Tag selection is in an error state on the Clean & Configure page.** "
         "Pairwise analysis requires at least 2 tags. Go back to page 2, "
         "section 5, and select more tags before running the pipeline."
+    )
+
+# v1.2.3: windows can be set to the second, so a window can be too short to
+# hold more than a handful of samples. Checked here because this is the first
+# place where both the windows and the timestep (set on page 2) are known.
+_short = short_window_warnings(subsets, cfg["timestep_ms"])
+if _short:
+    st.warning(
+        "⚠️ **Very short time windows.** These windows hold only a few samples "
+        f"at the current {cfg['timestep_ms']} ms timestep, so their results "
+        "rest on very little data:\n"
+        + "\n".join(f"- {line}" for line in _short)
     )
 
 if st.button(
@@ -470,7 +484,10 @@ if st.button(
                 continue
 
             if subset["windows"] and subset["window_mode"]:
-                df_subset = filter_subset_windows(df_proc, subset["windows"], subset["window_mode"])
+                df_subset = filter_subset_windows(
+                    df_proc, subset["windows"], subset["window_mode"],
+                    end_inclusive=subset.get("end_inclusive", True),
+                )
                 status.info(f"  {subset['name']}: {len(df_subset):,} rows after time filtering")
             else:
                 df_subset = df_proc
