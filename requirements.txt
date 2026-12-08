@@ -1,6 +1,7 @@
-# Versions match the bundled runtime of TrackLab - Companion v1.2.1 (Python 3.11)
+# Versions match the bundled runtime of TrackLab - Companion v1.2.3 (Python 3.11)
 streamlit==1.55.0
 pandas==2.3.3
 numpy==2.4.3
 plotly==6.6.0
+matplotlib==3.10.8  # used by pandas table colouring (Styler.background_gradient)
 tqdm==4.67.3
